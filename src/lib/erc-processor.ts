@@ -1,4 +1,4 @@
-import * as XLSX from "xlsx";
+import ExcelJS from "exceljs";
 import {
   CAC_HEADERS,
   CAC_SHEET_NAME,
@@ -6,8 +6,7 @@ import {
   DM_CODES,
   HTA_CODES,
   ProcessingConfig,
-  VITALS_LABS_END_IDX,
-  VITALS_LABS_START_IDX,
+  VITALS_ONLY_INDICES,
   getStaticDefault,
 } from "./cac-schema";
 import { CsvConsultation } from "./csv-parser";
@@ -47,19 +46,64 @@ export interface ProcessResult {
   manifestEntries: ManifestEntry[];
 }
 
-/** Converts Excel serial date (1900 date system) or string to YYYY-MM-DD. */
-function normalizeExcelDate(raw: unknown): string {
+/** 0-based indices of date columns in CAC_HEADERS (121 columns). */
+const DATE_COL_INDICES = new Set<number>([
+  6, 14, 16, 18, 21, 29, 31, 33, 35, 37, 39, 41, 43, 49, 53, 54, 64, 65, 83, 91,
+  92, 93, 94, 95, 96, 97, 109, 110, 118, 120,
+]);
+
+/** 0-based indices of columns that should remain strings (IDs, phone, codes, text). */
+const STRING_ONLY_INDICES = new Set<number>([
+  0, 1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15,
+]);
+
+function normalizeExcelCellValue(raw: ExcelJS.CellValue): string {
   if (raw === null || raw === undefined) return "";
-  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-    // Excel 1900 leap year bug adjustment: epoch is 1899-12-30 UTC
-    const utcMs = Date.UTC(1899, 11, 30) + Math.floor(raw) * 86400000;
-    const d = new Date(utcMs);
-    const yyyy = d.getUTCFullYear();
-    const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
-    const dd = String(d.getUTCDate()).padStart(2, "0");
+  if (raw instanceof Date) {
+    const yyyy = raw.getUTCFullYear();
+    const mm = String(raw.getUTCMonth() + 1).padStart(2, "0");
+    const dd = String(raw.getUTCDate()).padStart(2, "0");
     return `${yyyy}-${mm}-${dd}`;
   }
+  if (typeof raw === "object") {
+    if ("result" in raw && raw.result !== undefined) {
+      return normalizeExcelCellValue(raw.result as ExcelJS.CellValue);
+    }
+    if ("richText" in raw && Array.isArray(raw.richText)) {
+      return raw.richText.map((t) => t.text).join("").trim();
+    }
+    if ("text" in raw && typeof raw.text === "string") {
+      return raw.text.trim();
+    }
+  }
   return String(raw).trim();
+}
+
+/** Converts a normalized string back to ExcelJS native Date/number/string for writing. */
+function toExcelCellValue(
+  strVal: string,
+  colIdx: number
+): ExcelJS.CellValue {
+  if (DATE_COL_INDICES.has(colIdx)) {
+    const m = strVal.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (m) {
+      const year = Number(m[1]);
+      // Dates >= 1900-01-01 are stored as native Excel Dates; sentinels (1800/1845/1849) stay strings
+      if (year >= 1900) {
+        return new Date(Date.UTC(year, Number(m[2]) - 1, Number(m[3])));
+      }
+    }
+    return strVal;
+  }
+
+  if (!STRING_ONLY_INDICES.has(colIdx) && /^-?\d+(?:\.\d+)?$/.test(strVal)) {
+    const n = Number(strVal);
+    if (Number.isSafeInteger(n) || !Number.isNaN(n)) {
+      return n;
+    }
+  }
+
+  return strVal;
 }
 
 /** Parses DD/MM/YYYY HH:mm or YYYY-MM-DD into timestamp for sorting. */
@@ -98,7 +142,9 @@ function extractVitalsFromText(c: CsvConsultation): {
     out.tad = taMatch[2];
   }
 
-  const pesoMatch = blob.match(/\bPESO\s*[:=]?\s*(\d{2,3}(?:[.,]\d+)?)\s*(?:KG)?/i);
+  const pesoMatch = blob.match(
+    /\bPESO\s*[:=]?\s*(\d{2,3}(?:[.,]\d+)?)\s*(?:KG)?/i
+  );
   if (pesoMatch) {
     out.peso = pesoMatch[1].replace(",", ".");
   }
@@ -136,7 +182,11 @@ function mapRegimen(rips: string, erp: string): string {
 
 function mapEpsCode(erp: string): string {
   const e = erp.toUpperCase();
-  if (e.includes("EPS002") || e.includes("EPSS02") || e.includes("SALUD TOTAL")) {
+  if (
+    e.includes("EPS002") ||
+    e.includes("EPSS02") ||
+    e.includes("SALUD TOTAL")
+  ) {
     return "EPS002";
   }
   const codeMatch = e.match(/\b(EPS[S]?\d{3})\b/);
@@ -175,71 +225,53 @@ function escapeDelimitedCell(value: string, delimiter: string): string {
   return value;
 }
 
-export function processErcFiles(
+export async function processErcFiles(
   xlsxBuffer: ArrayBuffer,
   consultations: CsvConsultation[],
   config: ProcessingConfig
-): ProcessResult {
-  const workbook = XLSX.read(xlsxBuffer, { type: "array", cellDates: false });
-  const sheetName = workbook.SheetNames.includes(CAC_SHEET_NAME)
-    ? CAC_SHEET_NAME
-    : workbook.SheetNames[0];
-  const sheet = workbook.Sheets[sheetName];
-  const rawMatrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, {
-    header: 1,
-    defval: "",
-    raw: true,
-  });
+): Promise<ProcessResult> {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(xlsxBuffer);
 
-  if (rawMatrix.length === 0) {
+  const worksheet =
+    workbook.getWorksheet(CAC_SHEET_NAME) ?? workbook.worksheets[0];
+  if (!worksheet || worksheet.rowCount === 0) {
     throw new Error("El archivo Excel está vacío.");
   }
 
-  // Detect and remove helper column F (empty header between Campo 5 and Campo 6)
-  const rawHeaders = rawMatrix[0].map((h) => String(h ?? "").trim());
-  const removeColF =
-    rawHeaders.length >= 7 &&
-    rawHeaders[5] === "" &&
-    rawHeaders[4].startsWith("Campo 5") &&
-    rawHeaders[6].startsWith("Campo 6");
-
-  const dateColIndices = new Set<number>([
-    6, 14, 16, 18, 21, 29, 31, 33, 35, 37, 39, 41, 43, 49, 53, 54, 64, 65, 83,
-    91, 92, 93, 94, 95, 96, 97, 109, 110, 118, 120,
-  ]);
+  // Detect and remove helper column F (col 6 in 1-based ExcelJS) if empty header between Campo 5 and Campo 6
+  const h5 = normalizeExcelCellValue(worksheet.getRow(1).getCell(5).value);
+  const h6 = normalizeExcelCellValue(worksheet.getRow(1).getCell(6).value);
+  const h7 = normalizeExcelCellValue(worksheet.getRow(1).getCell(7).value);
+  if (h6 === "" && h5.startsWith("Campo 5") && h7.startsWith("Campo 6")) {
+    worksheet.spliceColumns(6, 1);
+  }
 
   const existingRows: string[][] = [];
+  const existingRowNumbers: number[] = [];
   const existingByDoc = new Map<string, number>();
 
-  for (let r = 1; r < rawMatrix.length; r++) {
-    const rawRow = rawMatrix[r];
-    if (!rawRow || rawRow.every((cell) => String(cell ?? "").trim() === "")) {
-      continue;
+  for (let r = 2; r <= worksheet.rowCount; r++) {
+    const xlRow = worksheet.getRow(r);
+    const rowVals: string[] = [];
+    let isBlank = true;
+
+    for (let c = 1; c <= CAC_HEADERS.length; c++) {
+      const val = normalizeExcelCellValue(xlRow.getCell(c).value);
+      if (val !== "") isBlank = false;
+      rowVals.push(val);
     }
 
-    const cleanRow: string[] = [];
-    for (let c = 0; c < rawRow.length; c++) {
-      if (removeColF && c === 5) continue;
-      const targetIdx = cleanRow.length;
-      if (targetIdx >= CAC_HEADERS.length) break;
-
-      const rawVal = rawRow[c];
-      const strVal = dateColIndices.has(targetIdx)
-        ? normalizeExcelDate(rawVal)
-        : String(rawVal ?? "").trim();
-      cleanRow.push(strVal);
-    }
-
-    while (cleanRow.length < CAC_HEADERS.length) {
-      cleanRow.push("");
-    }
-
-    const doc = cleanRow[5].trim();
+    if (isBlank) continue;
+    const doc = rowVals[5].trim();
     if (doc) {
       existingByDoc.set(doc, existingRows.length);
-      existingRows.push(cleanRow);
+      existingRows.push(rowVals);
+      existingRowNumbers.push(r);
     }
   }
+
+  const excelInputRows = existingRows.length;
 
   // Group CSV consultations by Documento
   const csvByDoc = new Map<string, CsvConsultation[]>();
@@ -251,6 +283,7 @@ export function processErcFiles(
 
   const manifestEntries: ManifestEntry[] = [];
   const touchedDocs = new Set<string>();
+  const appendedIndices: number[] = [];
   let updatedCount = 0;
   let appendedCount = 0;
   let preservedCount = 0;
@@ -290,7 +323,7 @@ export function processErcFiles(
         touchedDocs.add(doc);
         preservedCount++;
         const row = existingRows[existingByDoc.get(doc)!];
-        row[120] = config.fechaCorte; // Update Fecha de Corte
+        row[120] = config.fechaCorte;
         manifestEntries.push({
           documento: doc,
           nombre: fullName,
@@ -342,13 +375,13 @@ export function processErcFiles(
     setIfCsvPresent(0, chosen.primerNombre.toUpperCase(), "Campo 1");
     setIfCsvPresent(
       1,
-      chosen.segundoNombre ? chosen.segundoNombre.toUpperCase() : "NONE",
+      chosen.segundoNombre ? chosen.segundoNombre.toUpperCase() : row[1] || "NONE",
       "Campo 2"
     );
     setIfCsvPresent(2, chosen.primerApellido.toUpperCase(), "Campo 3");
     setIfCsvPresent(
       3,
-      chosen.segundoApellido ? chosen.segundoApellido.toUpperCase() : "NOAP",
+      chosen.segundoApellido ? chosen.segundoApellido.toUpperCase() : row[3] || "NOAP",
       "Campo 4"
     );
     setIfCsvPresent(4, chosen.tipoDocumento.toUpperCase(), "Campo 5");
@@ -399,15 +432,14 @@ export function processErcFiles(
     if (vitals.tas) setIfCsvPresent(26, vitals.tas, "Campo 25 TAS");
     if (vitals.tad) setIfCsvPresent(27, vitals.tad, "Campo 26 TAD");
 
-    // Fill any remaining empty cells with defaults (preserving existing Excel values!)
+    // Fill any remaining empty cells with defaults (preserving existing Excel values)
     const novitCols: string[] = [];
     for (let c = 0; c < CAC_HEADERS.length; c++) {
       if (!row[c] || row[c].trim() === "") {
         const def = getStaticDefault(c, config);
         row[c] = def;
         if (
-          c >= VITALS_LABS_START_IDX &&
-          c <= VITALS_LABS_END_IDX &&
+          (VITALS_ONLY_INDICES as readonly number[]).includes(c) &&
           def === "NOVIT"
         ) {
           const match = CAC_HEADERS[c].match(/^Campo\s+[\d.]+/);
@@ -423,7 +455,7 @@ export function processErcFiles(
     if (hasVitalsWarning) {
       novitWarningsCount++;
       details.push(
-        `[ADVERTENCIA NOVIT] Sin datos en CSV/Excel para: ${novitCols.join(", ")}`
+        `[ADVERTENCIA NOVIT] Sin signos vitales en CSV/Excel para: ${novitCols.join(", ")}`
       );
     }
 
@@ -442,7 +474,9 @@ export function processErcFiles(
       });
     } else {
       existingRows.push(row);
-      existingByDoc.set(doc, existingRows.length - 1);
+      const newIdx = existingRows.length - 1;
+      existingByDoc.set(doc, newIdx);
+      appendedIndices.push(newIdx);
       appendedCount++;
       manifestEntries.push({
         documento: doc,
@@ -458,7 +492,7 @@ export function processErcFiles(
   }
 
   // Existing Excel patients not present in this month's CSV
-  for (let i = 0; i < existingRows.length; i++) {
+  for (let i = 0; i < excelInputRows; i++) {
     const row = existingRows[i];
     const doc = row[5];
     if (!touchedDocs.has(doc)) {
@@ -477,25 +511,46 @@ export function processErcFiles(
     }
   }
 
-  // Build Excel workbook
-  const aoa: string[][] = [[...CAC_HEADERS], ...existingRows];
-  const outSheet = XLSX.utils.aoa_to_sheet(aoa);
-  const outWb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(outWb, outSheet, CAC_SHEET_NAME);
-  const outXlsxBuffer = XLSX.write(outWb, {
-    type: "array",
-    bookType: "xlsx",
-  }) as ArrayBuffer;
+  // Write updated values back into the original ExcelJS worksheet to preserve all styles/formats
+  for (let i = 0; i < excelInputRows; i++) {
+    const xlRow = worksheet.getRow(existingRowNumbers[i]);
+    const rowVals = existingRows[i];
+    for (let c = 0; c < CAC_HEADERS.length; c++) {
+      xlRow.getCell(c + 1).value = toExcelCellValue(rowVals[c], c);
+    }
+    xlRow.commit();
+  }
+
+  // Append new rows copying cell styles from template row (Row 2)
+  const templateRow = worksheet.getRow(2);
+  let nextRowNum = worksheet.rowCount + 1;
+  for (const idx of appendedIndices) {
+    const newRow = worksheet.getRow(nextRowNum++);
+    const rowVals = existingRows[idx];
+    newRow.height = templateRow.height;
+    for (let c = 0; c < CAC_HEADERS.length; c++) {
+      const targetCell = newRow.getCell(c + 1);
+      const tmplCell = templateRow.getCell(c + 1);
+      targetCell.style = { ...tmplCell.style };
+      targetCell.value = toExcelCellValue(rowVals[c], c);
+    }
+    newRow.commit();
+  }
+
+  const outXlsxBuffer = (await workbook.xlsx.writeBuffer()) as ArrayBuffer;
 
   // Build delimited .txt content
+  const aoa: string[][] = [[...CAC_HEADERS], ...existingRows];
   const txtContent = aoa
     .map((r) =>
-      r.map((cell) => escapeDelimitedCell(cell, config.txtDelimiter)).join(config.txtDelimiter)
+      r
+        .map((cell) => escapeDelimitedCell(cell, config.txtDelimiter))
+        .join(config.txtDelimiter)
     )
     .join("\r\n");
 
   const stats = {
-    excelInputRows: rawMatrix.length - 1,
+    excelInputRows,
     csvTotalRows: consultations.length,
     csvUniquePatients: csvByDoc.size,
     updatedCount,
@@ -523,7 +578,7 @@ export function processErcFiles(
     `- Pacientes nuevos agregados (APPENDED): ${stats.appendedCount}`,
     `- Pacientes conservados sin cambios (PRESERVED): ${stats.preservedCount}`,
     `- Pacientes CSV omitidos por no ser HTA/DM (SKIPPED): ${stats.skippedIneligibleCount}`,
-    `- Advertencias por signos vitales/labs faltantes (NOVIT): ${stats.novitWarningsCount}`,
+    `- Advertencias por signos vitales faltantes Campo 23-26 (NOVIT): ${stats.novitWarningsCount}`,
     `- Total filas en archivo final: ${stats.totalOutputRows}`,
     "",
     "DETALLE POR PACIENTE:",

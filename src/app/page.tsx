@@ -3,7 +3,10 @@
 import React, { useMemo, useState } from "react";
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Download,
   FileSpreadsheet,
   FileText,
@@ -40,6 +43,7 @@ export default function HomePage() {
   const [excelFile, setExcelFile] = useState<File | null>(null);
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [config, setConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
+  const [showDateOptions, setShowDateOptions] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [result, setResult] = useState<ProcessResult | null>(null);
@@ -57,7 +61,7 @@ export default function HomePage() {
         csvFile.text(),
       ]);
       const consultations = parseMotivoCsv(csvText);
-      const processed = processErcFiles(xlsxBuffer, consultations, config);
+      const processed = await processErcFiles(xlsxBuffer, consultations, config);
       setResult(processed);
       setLogFilter("ALL");
       setSearchQuery("");
@@ -169,52 +173,74 @@ export default function HomePage() {
 
       {/* Step 2: Configuration */}
       <section className="mb-6 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="mb-4 text-sm font-semibold uppercase tracking-wide text-slate-700">
-          Configuración de fechas y formato de salida
-        </h2>
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold uppercase tracking-wide text-slate-700">
+            Configuración de salida
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowDateOptions((prev) => !prev)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100"
+          >
+            <Calendar className="h-3.5 w-3.5 text-slate-500" />
+            {showDateOptions
+              ? "Ocultar opciones de fechas"
+              : "Mostrar opciones de fechas"}
+            {showDateOptions ? (
+              <ChevronUp className="h-3.5 w-3.5" />
+            ) : (
+              <ChevronDown className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">
-              Fecha de Corte (Campo 82)
-            </label>
-            <input
-              type="date"
-              value={config.fechaCorte}
-              onChange={(e) =>
-                setConfig({ ...config, fechaCorte: e.target.value })
-              }
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">
-              Fecha Afiliación EPS (Campo 15)
-            </label>
-            <input
-              type="date"
-              value={config.fechaAfiliacionDefault}
-              onChange={(e) =>
-                setConfig({
-                  ...config,
-                  fechaAfiliacionDefault: e.target.value,
-                })
-              }
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="mb-1 block text-xs font-medium text-slate-600">
-              Fecha Dx HTA por defecto (Campo 19)
-            </label>
-            <input
-              type="date"
-              value={config.fechaDxHtaDefault}
-              onChange={(e) =>
-                setConfig({ ...config, fechaDxHtaDefault: e.target.value })
-              }
-              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
-            />
-          </div>
+          {showDateOptions && (
+            <>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Fecha de Corte (Campo 82)
+                </label>
+                <input
+                  type="date"
+                  value={config.fechaCorte}
+                  onChange={(e) =>
+                    setConfig({ ...config, fechaCorte: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Fecha Afiliación EPS (Campo 15)
+                </label>
+                <input
+                  type="date"
+                  value={config.fechaAfiliacionDefault}
+                  onChange={(e) =>
+                    setConfig({
+                      ...config,
+                      fechaAfiliacionDefault: e.target.value,
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-slate-600">
+                  Fecha Dx HTA por defecto (Campo 19)
+                </label>
+                <input
+                  type="date"
+                  value={config.fechaDxHtaDefault}
+                  onChange={(e) =>
+                    setConfig({ ...config, fechaDxHtaDefault: e.target.value })
+                  }
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
+                />
+              </div>
+            </>
+          )}
           <div>
             <label className="mb-1 block text-xs font-medium text-slate-600">
               Delimitador archivo .txt

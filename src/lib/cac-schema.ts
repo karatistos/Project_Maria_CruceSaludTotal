@@ -157,10 +157,8 @@ export const CAC_HEADERS: readonly string[] = [
   "Campo 82 Fecha de Corte",
 ];
 
-/** 0-based indices in CAC_HEADERS for vitals & labs (Campo 23 to Campo 37). */
-export const VITALS_LABS_START_IDX = 24; // Campo 23 Peso (kg)
-export const VITALS_LABS_END_IDX = 46; // Campo 37 IECA/ARA-II
-export const VITALS_ONLY_INDICES = [24, 25, 26, 27]; // Campo 23, 24, 25, 26
+/** 0-based indices in CAC_HEADERS for vitals only (Campo 23 to Campo 26). */
+export const VITALS_ONLY_INDICES = [24, 25, 26, 27] as const; // Campo 23, 24, 25, 26
 
 export interface ProcessingConfig {
   fechaCorte: string; // Campo 82 (YYYY-MM-DD)
@@ -183,8 +181,8 @@ export const DEFAULT_CONFIG: ProcessingConfig = {
  * CSV and existing Excel are empty (or when appending a new patient).
  */
 export function getStaticDefault(colIdx: number, cfg: ProcessingConfig): string {
-  // Vitals & Labs (Campo 23 to Campo 37) -> "NOVIT"
-  if (colIdx >= VITALS_LABS_START_IDX && colIdx <= VITALS_LABS_END_IDX) {
+  // Vitals only (Campo 23 to Campo 26) -> "NOVIT"
+  if (colIdx >= 24 && colIdx <= 27) {
     return "NOVIT";
   }
 
@@ -209,6 +207,44 @@ export function getStaticDefault(colIdx: number, cfg: ProcessingConfig): string 
       return "98";
     case 23: // Campo 22 Etiología ERC
       return "5";
+    case 28: // Campo 27 Creatinina
+      return "99";
+    case 29: // Campo 27.1 Fecha última Creatinina
+      return "1800-01-01";
+    case 30: // Campo 28 Hemoglobina Glicosilada
+      return "98";
+    case 31: // Campo 28.1 Fecha última Hemoglobina Glicosilada
+      return "1845-01-01";
+    case 32: // Campo 29 Albuminuria
+      return "9999";
+    case 33: // Campo 29.1 Fecha última Albuminuria
+      return "1800-01-01";
+    case 34: // Campo 30 Relación Albuminuria/Creatinuria
+      return "9999";
+    case 35: // Campo 30.1 Fecha última Creatinuria
+      return "1800-01-01";
+    case 36: // Campo 31 Colesterol total
+      return "999";
+    case 37: // Campo 31.1 Fecha último Colesterol total
+      return "1845-01-01";
+    case 38: // Campo 32 HDL
+      return "999";
+    case 39: // Campo 32.1 Fecha último HDL
+      return "1845-01-01";
+    case 40: // Campo 33 LDL
+      return "999";
+    case 41: // Campo 33.1 Fecha último LDL
+      return "1845-01-01";
+    case 42: // Campo 34 PTH
+      return "9998";
+    case 43: // Campo 34.1 Fecha última PTH
+      return "1845-01-01";
+    case 44: // Campo 35 TFGe
+      return "999";
+    case 45: // Campo 36 IECA
+      return "2";
+    case 46: // Campo 37 ARA-II
+      return "3";
     case 47: // Campo 38 Diagnóstico ERC
       return "1";
     case 48: // Campo 39 Estadio ERC
