@@ -225,39 +225,48 @@ function escapeDelimitedCell(value: string, delimiter: string): string {
   return value;
 }
 
+function cloneStyle(style: Partial<ExcelJS.Style> | undefined): Partial<ExcelJS.Style> {
+  if (!style) return {};
+  return JSON.parse(JSON.stringify(style)) as Partial<ExcelJS.Style>;
+}
+
 export async function processErcFiles(
   xlsxBuffer: ArrayBuffer,
   consultations: CsvConsultation[],
   config: ProcessingConfig
 ): Promise<ProcessResult> {
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(xlsxBuffer);
+  const srcWorkbook = new ExcelJS.Workbook();
+  await srcWorkbook.xlsx.load(xlsxBuffer);
 
-  const worksheet =
-    workbook.getWorksheet(CAC_SHEET_NAME) ?? workbook.worksheets[0];
-  if (!worksheet || worksheet.rowCount === 0) {
+  const srcSheet =
+    srcWorkbook.getWorksheet(CAC_SHEET_NAME) ?? srcWorkbook.worksheets[0];
+  if (!srcSheet || srcSheet.rowCount === 0) {
     throw new Error("El archivo Excel está vacío.");
   }
 
-  // Detect and remove helper column F (col 6 in 1-based ExcelJS) if empty header between Campo 5 and Campo 6
-  const h5 = normalizeExcelCellValue(worksheet.getRow(1).getCell(5).value);
-  const h6 = normalizeExcelCellValue(worksheet.getRow(1).getCell(6).value);
-  const h7 = normalizeExcelCellValue(worksheet.getRow(1).getCell(7).value);
-  if (h6 === "" && h5.startsWith("Campo 5") && h7.startsWith("Campo 6")) {
-    worksheet.spliceColumns(6, 1);
-  }
+  // Detect helper column F (col 6 in 1-based ExcelJS) if empty header between Campo 5 and Campo 6
+  const h5 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(5).value);
+  const h6 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(6).value);
+  const h7 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(7).value);
+  const hasHelperColF =
+    h6 === "" && h5.startsWith("Campo 5") && h7.startsWith("Campo 6");
+
+  // Map 0-based CAC index (0..120) -> 1-based source Excel column index
+  const srcColForCacIdx = (cacIdx: number): number =>
+    hasHelperColF && cacIdx >= 5 ? cacIdx + 2 : cacIdx + 1;
 
   const existingRows: string[][] = [];
-  const existingRowNumbers: number[] = [];
   const existingByDoc = new Map<string, number>();
 
-  for (let r = 2; r <= worksheet.rowCount; r++) {
-    const xlRow = worksheet.getRow(r);
+  for (let r = 2; r <= srcSheet.rowCount; r++) {
+    const xlRow = srcSheet.getRow(r);
     const rowVals: string[] = [];
     let isBlank = true;
 
-    for (let c = 1; c <= CAC_HEADERS.length; c++) {
-      const val = normalizeExcelCellValue(xlRow.getCell(c).value);
+    for (let c = 0; c < CAC_HEADERS.length; c++) {
+      const val = normalizeExcelCellValue(
+        xlRow.getCell(srcColForCacIdx(c)).value
+      );
       if (val !== "") isBlank = false;
       rowVals.push(val);
     }
@@ -267,7 +276,6 @@ export async function processErcFiles(
     if (doc) {
       existingByDoc.set(doc, existingRows.length);
       existingRows.push(rowVals);
-      existingRowNumbers.push(r);
     }
   }
 
@@ -283,7 +291,6 @@ export async function processErcFiles(
 
   const manifestEntries: ManifestEntry[] = [];
   const touchedDocs = new Set<string>();
-  const appendedIndices: number[] = [];
   let updatedCount = 0;
   let appendedCount = 0;
   let preservedCount = 0;
@@ -476,7 +483,6 @@ export async function processErcFiles(
       existingRows.push(row);
       const newIdx = existingRows.length - 1;
       existingByDoc.set(doc, newIdx);
-      appendedIndices.push(newIdx);
       appendedCount++;
       manifestEntries.push({
         documento: doc,
@@ -511,33 +517,53 @@ export async function processErcFiles(
     }
   }
 
-  // Write updated values back into the original ExcelJS worksheet to preserve all styles/formats
-  for (let i = 0; i < excelInputRows; i++) {
-    const xlRow = worksheet.getRow(existingRowNumbers[i]);
-    const rowVals = existingRows[i];
+  // Build a clean output workbook while preserving exact visual styles, widths, and formats
+  const outWorkbook = new ExcelJS.Workbook();
+  const outSheet = outWorkbook.addWorksheet(CAC_SHEET_NAME, {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+
+  const srcHeaderRow = srcSheet.getRow(1);
+  const srcTemplateRow = srcSheet.getRow(2);
+
+  // Copy column widths
+  outSheet.columns = CAC_HEADERS.map((header, c) => {
+    const srcCol = srcSheet.getColumn(srcColForCacIdx(c));
+    return {
+      header,
+      key: `col_${c}`,
+      width: srcCol.width ?? 22,
+    };
+  });
+
+  // Style header row
+  const outHeaderRow = outSheet.getRow(1);
+  if (srcHeaderRow.height) outHeaderRow.height = srcHeaderRow.height;
+  for (let c = 0; c < CAC_HEADERS.length; c++) {
+    const cell = outHeaderRow.getCell(c + 1);
+    cell.value = CAC_HEADERS[c];
+    cell.style = cloneStyle(srcHeaderRow.getCell(srcColForCacIdx(c)).style);
+  }
+  outHeaderRow.commit();
+
+  // Pre-clone template data styles for all 121 columns
+  const dataColStyles = CAC_HEADERS.map((_, c) =>
+    cloneStyle(srcTemplateRow.getCell(srcColForCacIdx(c)).style)
+  );
+
+  for (let r = 0; r < existingRows.length; r++) {
+    const rowVals = existingRows[r];
+    const outRow = outSheet.getRow(r + 2);
+    if (srcTemplateRow.height) outRow.height = srcTemplateRow.height;
     for (let c = 0; c < CAC_HEADERS.length; c++) {
-      xlRow.getCell(c + 1).value = toExcelCellValue(rowVals[c], c);
+      const cell = outRow.getCell(c + 1);
+      cell.style = cloneStyle(dataColStyles[c]);
+      cell.value = toExcelCellValue(rowVals[c], c);
     }
-    xlRow.commit();
+    outRow.commit();
   }
 
-  // Append new rows copying cell styles from template row (Row 2)
-  const templateRow = worksheet.getRow(2);
-  let nextRowNum = worksheet.rowCount + 1;
-  for (const idx of appendedIndices) {
-    const newRow = worksheet.getRow(nextRowNum++);
-    const rowVals = existingRows[idx];
-    newRow.height = templateRow.height;
-    for (let c = 0; c < CAC_HEADERS.length; c++) {
-      const targetCell = newRow.getCell(c + 1);
-      const tmplCell = templateRow.getCell(c + 1);
-      targetCell.style = { ...tmplCell.style };
-      targetCell.value = toExcelCellValue(rowVals[c], c);
-    }
-    newRow.commit();
-  }
-
-  const outXlsxBuffer = (await workbook.xlsx.writeBuffer()) as ArrayBuffer;
+  const outXlsxBuffer = (await outWorkbook.xlsx.writeBuffer()) as ArrayBuffer;
 
   // Build delimited .txt content
   const aoa: string[][] = [[...CAC_HEADERS], ...existingRows];
