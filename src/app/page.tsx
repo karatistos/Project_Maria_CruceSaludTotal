@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Download,
+  FileArchive,
   FileSpreadsheet,
   FileText,
   HeartPulse,
@@ -284,11 +285,24 @@ export default function HomePage() {
               }
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:border-blue-500 focus:outline-none"
             >
+              <option value={"\t"}>Tabulador (Tab) — Estándar CAC</option>
               <option value=";">Punto y coma (;)</option>
               <option value=",">Coma (,)</option>
               <option value="|">Barra vertical (|)</option>
-              <option value={"\t"}>Tabulador (Tab)</option>
             </select>
+          </div>
+          <div className="flex items-end pb-2">
+            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
+              <input
+                type="checkbox"
+                checked={config.includeTxtHeader}
+                onChange={(e) =>
+                  setConfig({ ...config, includeTxtHeader: e.target.checked })
+                }
+                className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              Incluir encabezados en .txt
+            </label>
           </div>
         </div>
 
@@ -386,7 +400,7 @@ export default function HomePage() {
               type="button"
               onClick={() =>
                 downloadBlob(
-                  new Blob(["\uFEFF" + result.txtContent], {
+                  new Blob([result.txtContent], {
                     type: "text/plain;charset=utf-8",
                   }),
                   `${result.baseFilename}.txt`
@@ -396,6 +410,21 @@ export default function HomePage() {
             >
               <FileText className="h-4 w-4" />
               Descargar .txt
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                downloadBlob(
+                  new Blob([result.txtZipBuffer], {
+                    type: "application/zip",
+                  }),
+                  `${result.baseFilename}.zip`
+                )
+              }
+              className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+            >
+              <FileArchive className="h-4 w-4" />
+              Descargar .txt (.zip)
             </button>
             <button
               type="button"

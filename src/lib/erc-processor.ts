@@ -1,4 +1,5 @@
 import ExcelJS from "exceljs";
+import JSZip from "jszip";
 import {
   CAC_HEADERS,
   CAC_SHEET_NAME,
@@ -31,6 +32,7 @@ export interface ProcessResult {
   rows: string[][];
   xlsxBuffer: ArrayBuffer;
   txtContent: string;
+  txtZipBuffer: ArrayBuffer;
   manifestText: string;
   baseFilename: string;
   stats: {
@@ -614,15 +616,28 @@ export async function processErcFiles(
 
   const outXlsxBuffer = (await outWorkbook.xlsx.writeBuffer()) as ArrayBuffer;
 
-  // Build delimited .txt content
-  const aoa: string[][] = [[...CAC_HEADERS], ...existingRows];
-  const txtContent = aoa
+  const baseFilename = `${config.ipsCode}_${formatCutoffForFilename(config.fechaCorte)}_ERC_PRECURSORAS`;
+
+  // Build delimited .txt content (no header row by default, CRLF, no trailing newline)
+  const txtRows: string[][] = config.includeTxtHeader
+    ? [[...CAC_HEADERS], ...existingRows]
+    : existingRows;
+  const txtContent = txtRows
     .map((r) =>
       r
         .map((cell) => escapeDelimitedCell(cell, config.txtDelimiter))
         .join(config.txtDelimiter)
     )
     .join("\r\n");
+
+  // Compress .txt into a .zip archive
+  const zip = new JSZip();
+  zip.file(`${baseFilename}.txt`, txtContent);
+  const txtZipBuffer = await zip.generateAsync({
+    type: "arraybuffer",
+    compression: "DEFLATE",
+    compressionOptions: { level: 9 },
+  });
 
   const stats = {
     excelInputRows,
@@ -637,8 +652,6 @@ export async function processErcFiles(
     existeWarningsCount,
     totalOutputRows: existingRows.length,
   };
-
-  const baseFilename = `${config.ipsCode}_${formatCutoffForFilename(config.fechaCorte)}_ERC_PRECURSORAS`;
 
   const manifestLines: string[] = [
     "======================================================================",
@@ -673,6 +686,7 @@ export async function processErcFiles(
     rows: existingRows,
     xlsxBuffer: outXlsxBuffer,
     txtContent,
+    txtZipBuffer,
     manifestText: manifestLines.join("\r\n"),
     baseFilename,
     stats,

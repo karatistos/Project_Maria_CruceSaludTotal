@@ -164,7 +164,8 @@ export interface ProcessingConfig {
   fechaCorte: string; // Campo 82 (YYYY-MM-DD)
   fechaAfiliacionDefault: string; // Campo 15 (YYYY-MM-DD)
   fechaDxHtaDefault: string; // Campo 19 (YYYY-MM-DD)
-  txtDelimiter: ";" | "," | "|" | "\t";
+  txtDelimiter: "\t" | ";" | "," | "|";
+  includeTxtHeader: boolean;
   ipsCode: string; // Campo 16
 }
 
@@ -172,7 +173,8 @@ export const DEFAULT_CONFIG: ProcessingConfig = {
   fechaCorte: "2027-06-30",
   fechaAfiliacionDefault: "2026-02-27",
   fechaDxHtaDefault: "2026-02-27",
-  txtDelimiter: ";",
+  txtDelimiter: "\t",
+  includeTxtHeader: false,
   ipsCode: "680010393008",
 };
 
