@@ -16,7 +16,8 @@ export type PatientActionStatus =
   | "UPDATED"
   | "APPENDED"
   | "PRESERVED"
-  | "SKIPPED_INELIGIBLE";
+  | "SKIPPED_INELIGIBLE"
+  | "EXCEL_ONLY";
 
 export interface ManifestEntry {
   documento: string;
@@ -230,9 +231,60 @@ function escapeDelimitedCell(value: string, delimiter: string): string {
   return value;
 }
 
-function cloneStyle(style: Partial<ExcelJS.Style> | undefined): Partial<ExcelJS.Style> {
+function cloneStyle(
+  style: Partial<ExcelJS.Style> | undefined
+): Partial<ExcelJS.Style> {
   if (!style) return {};
   return JSON.parse(JSON.stringify(style)) as Partial<ExcelJS.Style>;
+}
+
+/** Transliterates Ñ->N, strips accents, and removes non-letter characters. */
+function sanitizeName(raw: string): string {
+  if (!raw) return "";
+  return raw
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toUpperCase()
+    .replace(/[^A-Z\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isValidPeso(val: string): boolean {
+  const n = Number(val);
+  return /^\d+(?:\.\d+)?$/.test(val.trim()) && n >= 2 && n <= 250;
+}
+
+function isValidTalla(val: string): boolean {
+  const n = Number(val);
+  return /^\d+(?:\.\d+)?$/.test(val.trim()) && n >= 40 && n <= 220;
+}
+
+function isValidTas(val: string): boolean {
+  const n = Number(val);
+  return /^\d+(?:\.\d+)?$/.test(val.trim()) && ((n >= 50 && n <= 300) || n === 999);
+}
+
+function isValidTad(val: string, tasVal?: string): boolean {
+  const n = Number(val);
+  if (!/^\d+(?:\.\d+)?$/.test(val.trim())) return false;
+  if (n === 999) return true;
+  if (n < 20 || n > 200) return false;
+  if (tasVal) {
+    const tas = Number(tasVal);
+    if (!Number.isNaN(tas) && tas <= 300 && n >= tas) return false;
+  }
+  return true;
+}
+
+/** Normalizes a row for .txt CAC submission (e.g. EXISTE -> 99). */
+function sanitizeRowForTxt(row: string[]): string[] {
+  const out = [...row];
+  if (out[28] === "EXISTE") {
+    out[28] = "99";
+    if (!out[29]) out[29] = "1800-01-01";
+  }
+  return out;
 }
 
 export async function processErcFiles(
@@ -316,6 +368,7 @@ export async function processErcFiles(
 
   const manifestEntries: ManifestEntry[] = [];
   const touchedDocs = new Set<string>();
+  const redV18RowIndices = new Set<number>();
   let updatedCount = 0;
   let appendedCount = 0;
   let preservedCount = 0;
@@ -406,17 +459,17 @@ export async function processErcFiles(
       }
     };
 
-    // Demographics (Campo 1 - Campo 14)
-    setIfCsvPresent(0, chosen.primerNombre.toUpperCase(), "Campo 1");
+    // Demographics (Campo 1 - Campo 14) with ASCII/letter name sanitization
+    setIfCsvPresent(0, sanitizeName(chosen.primerNombre), "Campo 1");
     setIfCsvPresent(
       1,
-      chosen.segundoNombre ? chosen.segundoNombre.toUpperCase() : row[1] || "NONE",
+      chosen.segundoNombre ? sanitizeName(chosen.segundoNombre) : row[1] || "NONE",
       "Campo 2"
     );
-    setIfCsvPresent(2, chosen.primerApellido.toUpperCase(), "Campo 3");
+    setIfCsvPresent(2, sanitizeName(chosen.primerApellido), "Campo 3");
     setIfCsvPresent(
       3,
-      chosen.segundoApellido ? chosen.segundoApellido.toUpperCase() : row[3] || "NOAP",
+      chosen.segundoApellido ? sanitizeName(chosen.segundoApellido) : row[3] || "NOAP",
       "Campo 4"
     );
     setIfCsvPresent(4, chosen.tipoDocumento.toUpperCase(), "Campo 5");
@@ -440,38 +493,99 @@ export async function processErcFiles(
       row[13] = "0000000000";
     }
 
-    // Chronic Diagnoses (never erase existing "1")
+    // HTA (V18, V19, V19.1): if V18=2, force 1 + flag red in Excel for manual inspection
     const prevHta = row[17];
+    let flagV18Red = false;
     if (prevHta === "1" || hasHta) {
       if (isExisting && prevHta !== "1" && hasHta) {
         details.push('Campo 18 (HTA): "2" → "1"');
       }
       row[17] = "1";
-    } else if (!row[17]) {
-      row[17] = "2";
+    } else {
+      row[17] = "1";
+      flagV18Red = true;
+      details.push(
+        '[ADVERTENCIA V18] Paciente sin HTA (V18=2); marcado como "1" con celda roja en Excel para revisión manual.'
+      );
+    }
+    if (!row[18] || row[18] === "1845-01-01") {
+      row[18] = config.fechaDxHtaDefault;
+    }
+    if (!row[19] || row[19] === "98") {
+      row[19] = "1000";
     }
 
+    // Diabetes (V20, V21, V21.1, V28, V28.1) consistency
     const prevDm = row[20];
     if (prevDm === "1" || hasDm) {
       if (isExisting && prevDm !== "1" && hasDm) {
         details.push('Campo 20 (DM): "2" → "1"');
       }
       row[20] = "1";
-    } else if (!row[20]) {
+      if (!row[21] || row[21] === "1845-01-01") {
+        row[21] = config.fechaDxHtaDefault;
+      }
+      if (!row[22] || row[22] === "98") {
+        row[22] = "1000";
+      }
+      if (!row[30] || row[30] === "98") {
+        row[30] = "99";
+      }
+      if (!row[31] || row[31] === "1845-01-01") {
+        row[31] = "1800-01-01";
+      }
+    } else {
       row[20] = "2";
+      row[21] = "1845-01-01";
+      row[22] = "98";
+      row[30] = "98";
+      row[31] = "1845-01-01";
     }
 
     // Vitals: prefer Signos Vitales CSV (AK, AJ, AO, AP), fallback to text extraction
     const csvVitals = vitalsByDoc.get(doc);
-    const pesoVal = csvVitals?.peso || vitals.peso || "";
-    const tallaVal = csvVitals?.talla || vitals.talla || "";
-    const tasVal = csvVitals?.tas || vitals.tas || "";
-    const tadVal = csvVitals?.tad || vitals.tad || "";
+    const pesoVal = (csvVitals?.peso || vitals.peso || "").trim();
+    const tallaVal = (csvVitals?.talla || vitals.talla || "").trim();
+    const tasVal = (csvVitals?.tas || vitals.tas || "").trim();
+    const tadVal = (csvVitals?.tad || vitals.tad || "").trim();
 
-    if (pesoVal) setIfCsvPresent(24, pesoVal, "Campo 23 Peso (AK)");
-    if (tallaVal) setIfCsvPresent(25, tallaVal, "Campo 24 Talla (AJ)");
-    if (tasVal) setIfCsvPresent(26, tasVal, "Campo 25 TAS (AO)");
-    if (tadVal) setIfCsvPresent(27, tadVal, "Campo 26 TAD (AP)");
+    if (pesoVal) {
+      if (isValidPeso(pesoVal)) {
+        setIfCsvPresent(24, pesoVal, "Campo 23 Peso (AK)");
+      } else {
+        details.push(
+          `[ADVERTENCIA V23] Peso inválido/cero ("${pesoVal}") ignorado${isExisting ? "; se conserva valor previo" : ""}.`
+        );
+      }
+    }
+    if (tallaVal) {
+      if (isValidTalla(tallaVal)) {
+        setIfCsvPresent(25, tallaVal, "Campo 24 Talla (AJ)");
+      } else {
+        details.push(
+          `[ADVERTENCIA V24] Talla inválida/cero ("${tallaVal}") ignorada${isExisting ? "; se conserva valor previo" : ""}.`
+        );
+      }
+    }
+    if (tasVal) {
+      if (isValidTas(tasVal)) {
+        setIfCsvPresent(26, tasVal, "Campo 25 TAS (AO)");
+      } else {
+        details.push(
+          `[ADVERTENCIA V25] TAS fuera de rango ("${tasVal}") ignorada.`
+        );
+      }
+    }
+    if (tadVal) {
+      const effectiveTas = row[26] && isValidTas(row[26]) ? row[26] : tasVal;
+      if (isValidTad(tadVal, effectiveTas)) {
+        setIfCsvPresent(27, tadVal, "Campo 26 TAD (AP)");
+      } else {
+        details.push(
+          `[ADVERTENCIA V26] TAD fuera de rango o >= TAS ("${tadVal}") ignorada.`
+        );
+      }
+    }
 
     // Check RESULTADOS DE EXAMENES across patient's consultations -> Campo 27 = "EXISTE"
     const examTexts = patientConsults
@@ -515,7 +629,9 @@ export async function processErcFiles(
     }
 
     if (isExisting) {
-      existingRows[existingByDoc.get(doc)!] = row;
+      const targetIdx = existingByDoc.get(doc)!;
+      existingRows[targetIdx] = row;
+      if (flagV18Red) redV18RowIndices.add(targetIdx);
       updatedCount++;
       manifestEntries.push({
         documento: doc,
@@ -532,6 +648,7 @@ export async function processErcFiles(
       existingRows.push(row);
       const newIdx = existingRows.length - 1;
       existingByDoc.set(doc, newIdx);
+      if (flagV18Red) redV18RowIndices.add(newIdx);
       appendedCount++;
       manifestEntries.push({
         documento: doc,
@@ -547,9 +664,14 @@ export async function processErcFiles(
     }
   }
 
-  // Existing Excel patients not present in this month's CSV
+  // Existing Excel patients not present in this month's CSV (still sanitize names & V34)
   for (let i = 0; i < excelInputRows; i++) {
     const row = existingRows[i];
+    row[0] = sanitizeName(row[0]);
+    row[1] = row[1] ? sanitizeName(row[1]) : "NONE";
+    row[2] = sanitizeName(row[2]);
+    row[3] = row[3] ? sanitizeName(row[3]) : "NOAP";
+    if (row[42] === "9998") row[42] = "9988";
     const doc = row[5];
     if (!touchedDocs.has(doc)) {
       row[120] = config.fechaCorte;
@@ -609,6 +731,18 @@ export async function processErcFiles(
     for (let c = 0; c < CAC_HEADERS.length; c++) {
       const cell = outRow.getCell(c + 1);
       cell.style = cloneStyle(dataColStyles[c]);
+      if (c === 17 && redV18RowIndices.has(r)) {
+        cell.fill = {
+          type: "pattern",
+          pattern: "solid",
+          fgColor: { argb: "FFFFC7CE" },
+        };
+        cell.font = {
+          ...(cell.font ?? {}),
+          color: { argb: "FF9C0006" },
+          bold: true,
+        };
+      }
       cell.value = toExcelCellValue(rowVals[c], c);
     }
     outRow.commit();
@@ -618,10 +752,11 @@ export async function processErcFiles(
 
   const baseFilename = `${config.ipsCode}_${formatCutoffForFilename(config.fechaCorte)}_ERC_PRECURSORAS`;
 
-  // Build delimited .txt content (no header row by default, CRLF, no trailing newline)
+  // Build delimited .txt content (sanitize EXISTE -> 99, no header row by default, CRLF)
+  const txtDataRows = existingRows.map(sanitizeRowForTxt);
   const txtRows: string[][] = config.includeTxtHeader
-    ? [[...CAC_HEADERS], ...existingRows]
-    : existingRows;
+    ? [[...CAC_HEADERS], ...txtDataRows]
+    : txtDataRows;
   const txtContent = txtRows
     .map((r) =>
       r
@@ -679,6 +814,181 @@ export async function processErcFiles(
       (e) =>
         `[${e.status}]${e.hasVitalsWarning ? " [WARN: NOVIT]" : ""}${e.hasExamenesWarning ? " [WARN: CAMPO 27 EXISTE]" : ""} Doc: ${e.documento} | ${e.nombre}\n  - ${e.details.join("\n  - ")}`
     ),
+  ];
+
+  return {
+    headers: CAC_HEADERS,
+    rows: existingRows,
+    xlsxBuffer: outXlsxBuffer,
+    txtContent,
+    txtZipBuffer,
+    manifestText: manifestLines.join("\r\n"),
+    baseFilename,
+    stats,
+    manifestEntries,
+  };
+}
+
+/**
+ * Excel-only mode: reads a manually corrected .xlsx, sanitizes names, ensures
+ * Fecha de Corte & V34=9988, strips helper col F if present, and exports .xlsx,
+ * .txt (with EXISTE->99), .zip, and Manifest Log without any CSV migration.
+ */
+export async function processExcelOnly(
+  xlsxBuffer: ArrayBuffer,
+  config: ProcessingConfig
+): Promise<ProcessResult> {
+  const srcWorkbook = new ExcelJS.Workbook();
+  await srcWorkbook.xlsx.load(xlsxBuffer);
+
+  const srcSheet =
+    srcWorkbook.getWorksheet(CAC_SHEET_NAME) ?? srcWorkbook.worksheets[0];
+  if (!srcSheet || srcSheet.rowCount === 0) {
+    throw new Error("El archivo Excel está vacío.");
+  }
+
+  const h5 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(5).value);
+  const h6 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(6).value);
+  const h7 = normalizeExcelCellValue(srcSheet.getRow(1).getCell(7).value);
+  const hasHelperColF =
+    h6 === "" && h5.startsWith("Campo 5") && h7.startsWith("Campo 6");
+
+  const srcColForCacIdx = (cacIdx: number): number =>
+    hasHelperColF && cacIdx >= 5 ? cacIdx + 2 : cacIdx + 1;
+
+  const existingRows: string[][] = [];
+  const manifestEntries: ManifestEntry[] = [];
+  let novitWarningsCount = 0;
+  let existeWarningsCount = 0;
+
+  for (let r = 2; r <= srcSheet.rowCount; r++) {
+    const xlRow = srcSheet.getRow(r);
+    const rowVals: string[] = [];
+    let isBlank = true;
+
+    for (let c = 0; c < CAC_HEADERS.length; c++) {
+      const val = normalizeExcelCellValue(
+        xlRow.getCell(srcColForCacIdx(c)).value
+      );
+      if (val !== "") isBlank = false;
+      rowVals.push(val);
+    }
+    if (isBlank) continue;
+
+    rowVals[0] = sanitizeName(rowVals[0]);
+    rowVals[1] = rowVals[1] ? sanitizeName(rowVals[1]) : "NONE";
+    rowVals[2] = sanitizeName(rowVals[2]);
+    rowVals[3] = rowVals[3] ? sanitizeName(rowVals[3]) : "NOAP";
+    if (rowVals[42] === "9998") rowVals[42] = "9988";
+    rowVals[120] = config.fechaCorte;
+
+    const hasNovit = VITALS_ONLY_INDICES.some((idx) => rowVals[idx] === "NOVIT");
+    const hasExiste = rowVals[28] === "EXISTE";
+    if (hasNovit) novitWarningsCount++;
+    if (hasExiste) existeWarningsCount++;
+
+    existingRows.push(rowVals);
+    manifestEntries.push({
+      documento: rowVals[5],
+      nombre: [rowVals[0], rowVals[1], rowVals[2], rowVals[3]].join(" "),
+      status: "EXCEL_ONLY",
+      hasVitalsWarning: hasNovit,
+      hasExamenesWarning: hasExiste,
+      details: [
+        "Exportado desde modo Solo Excel (sin migración CSV).",
+        ...(hasNovit ? ["[ADVERTENCIA NOVIT] Aún contiene NOVIT en Campo 23-26."] : []),
+        ...(hasExiste ? ['[ADVERTENCIA EXISTE] Campo 27="EXISTE" en Excel (convertido a 99 en .txt).'] : []),
+      ],
+    });
+  }
+
+  const outWorkbook = new ExcelJS.Workbook();
+  const outSheet = outWorkbook.addWorksheet(CAC_SHEET_NAME, {
+    views: [{ state: "frozen", ySplit: 1 }],
+  });
+
+  const srcHeaderRow = srcSheet.getRow(1);
+  const srcTemplateRow = srcSheet.getRow(2);
+
+  outSheet.columns = CAC_HEADERS.map((header, c) => ({
+    header,
+    key: `col_${c}`,
+    width: srcSheet.getColumn(srcColForCacIdx(c)).width ?? 22,
+  }));
+
+  const outHeaderRow = outSheet.getRow(1);
+  if (srcHeaderRow.height) outHeaderRow.height = srcHeaderRow.height;
+  for (let c = 0; c < CAC_HEADERS.length; c++) {
+    const cell = outHeaderRow.getCell(c + 1);
+    cell.value = CAC_HEADERS[c];
+    cell.style = cloneStyle(srcHeaderRow.getCell(srcColForCacIdx(c)).style);
+  }
+  outHeaderRow.commit();
+
+  const dataColStyles = CAC_HEADERS.map((_, c) =>
+    cloneStyle(srcTemplateRow.getCell(srcColForCacIdx(c)).style)
+  );
+
+  for (let r = 0; r < existingRows.length; r++) {
+    const rowVals = existingRows[r];
+    const outRow = outSheet.getRow(r + 2);
+    if (srcTemplateRow.height) outRow.height = srcTemplateRow.height;
+    for (let c = 0; c < CAC_HEADERS.length; c++) {
+      const cell = outRow.getCell(c + 1);
+      cell.style = cloneStyle(dataColStyles[c]);
+      cell.value = toExcelCellValue(rowVals[c], c);
+    }
+    outRow.commit();
+  }
+
+  const outXlsxBuffer = (await outWorkbook.xlsx.writeBuffer()) as ArrayBuffer;
+  const baseFilename = `${config.ipsCode}_${formatCutoffForFilename(config.fechaCorte)}_ERC_PRECURSORAS`;
+
+  const txtDataRows = existingRows.map(sanitizeRowForTxt);
+  const txtRows: string[][] = config.includeTxtHeader
+    ? [[...CAC_HEADERS], ...txtDataRows]
+    : txtDataRows;
+  const txtContent = txtRows
+    .map((r) =>
+      r
+        .map((cell) => escapeDelimitedCell(cell, config.txtDelimiter))
+        .join(config.txtDelimiter)
+    )
+    .join("\r\n");
+
+  const zip = new JSZip();
+  zip.file(`${baseFilename}.txt`, txtContent);
+  const txtZipBuffer = await zip.generateAsync({
+    type: "arraybuffer",
+    compression: "DEFLATE",
+    compressionOptions: { level: 9 },
+  });
+
+  const stats = {
+    excelInputRows: existingRows.length,
+    csvTotalRows: 0,
+    csvUniquePatients: 0,
+    vitalsCsvRows: 0,
+    updatedCount: 0,
+    appendedCount: 0,
+    preservedCount: existingRows.length,
+    skippedIneligibleCount: 0,
+    novitWarningsCount,
+    existeWarningsCount,
+    totalOutputRows: existingRows.length,
+  };
+
+  const manifestLines: string[] = [
+    "======================================================================",
+    "MANIFEST LOG - MODO SOLO EXCEL (SIN CSV)",
+    `Fecha de generacion: ${new Date().toISOString()}`,
+    `Archivo base salida: ${baseFilename}`,
+    `Fecha de Corte (Campo 82): ${config.fechaCorte}`,
+    "======================================================================",
+    "",
+    `Total filas procesadas: ${stats.totalOutputRows}`,
+    `Advertencias NOVIT restantes: ${stats.novitWarningsCount}`,
+    `Advertencias EXISTE (convertidas a 99 en .txt): ${stats.existeWarningsCount}`,
   ];
 
   return {

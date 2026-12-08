@@ -238,7 +238,7 @@ export function getStaticDefault(colIdx: number, cfg: ProcessingConfig): string 
     case 41: // Campo 33.1 Fecha último LDL
       return "1845-01-01";
     case 42: // Campo 34 PTH
-      return "9998";
+      return "9988";
     case 43: // Campo 34.1 Fecha última PTH
       return "1845-01-01";
     case 44: // Campo 35 TFGe

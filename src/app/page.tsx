@@ -26,6 +26,7 @@ import {
   PatientActionStatus,
   ProcessResult,
   processErcFiles,
+  processExcelOnly,
 } from "@/lib/erc-processor";
 
 type LogFilter = "ALL" | "WARNINGS" | "EXISTE" | PatientActionStatus;
@@ -45,6 +46,7 @@ export default function HomePage() {
   const [excelFile, setExcelFile] = useState<File | null>(null);
   const [csvFile, setCsvFile] = useState<File | null>(null);
   const [vitalsFile, setVitalsFile] = useState<File | null>(null);
+  const [excelOnlyMode, setExcelOnlyMode] = useState(false);
   const [config, setConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
   const [showDateOptions, setShowDateOptions] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -54,24 +56,28 @@ export default function HomePage() {
   const [searchQuery, setSearchQuery] = useState("");
 
   const handleProcess = async () => {
-    if (!excelFile || !csvFile) return;
+    if (!excelFile || (!excelOnlyMode && !csvFile)) return;
     setIsProcessing(true);
     setErrorMsg(null);
 
     try {
-      const [xlsxBuffer, csvText, vitalsText] = await Promise.all([
-        excelFile.arrayBuffer(),
-        csvFile.text(),
-        vitalsFile ? vitalsFile.text() : Promise.resolve(null),
-      ]);
-      const consultations = parseMotivoCsv(csvText);
-      const vitalsRecords = vitalsText ? parseVitalsCsv(vitalsText) : [];
-      const processed = await processErcFiles(
-        xlsxBuffer,
-        consultations,
-        config,
-        vitalsRecords
-      );
+      const xlsxBuffer = await excelFile.arrayBuffer();
+      const processed = excelOnlyMode
+        ? await processExcelOnly(xlsxBuffer, config)
+        : await (async () => {
+            const [csvText, vitalsText] = await Promise.all([
+              csvFile!.text(),
+              vitalsFile ? vitalsFile.text() : Promise.resolve(null),
+            ]);
+            const consultations = parseMotivoCsv(csvText);
+            const vitalsRecords = vitalsText ? parseVitalsCsv(vitalsText) : [];
+            return processErcFiles(
+              xlsxBuffer,
+              consultations,
+              config,
+              vitalsRecords
+            );
+          })();
       setResult(processed);
       setLogFilter("ALL");
       setSearchQuery("");
@@ -120,6 +126,8 @@ export default function HomePage() {
         return "bg-slate-100 text-slate-700 border-slate-200";
       case "SKIPPED_INELIGIBLE":
         return "bg-amber-50 text-amber-800 border-amber-200";
+      case "EXCEL_ONLY":
+        return "bg-indigo-100 text-indigo-800 border-indigo-200";
     }
   };
 
@@ -144,8 +152,41 @@ export default function HomePage() {
         </div>
       </header>
 
+      {/* Mode Toggle */}
+      <div className="mb-4 flex items-center justify-between rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
+        <div>
+          <span className="text-sm font-semibold text-slate-800">
+            Modo solo Excel (sin CSV)
+          </span>
+          <p className="text-xs text-slate-500">
+            Actívalo si ya corregiste el Excel manualmente y solo necesitas
+            generar el <code>.xlsx</code>, <code>.txt</code> y{" "}
+            <code>.zip</code> finales.
+          </p>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={excelOnlyMode}
+          onClick={() => setExcelOnlyMode((prev) => !prev)}
+          className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+            excelOnlyMode ? "bg-blue-600" : "bg-slate-300"
+          }`}
+        >
+          <span
+            className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${
+              excelOnlyMode ? "translate-x-5" : "translate-x-0"
+            }`}
+          />
+        </button>
+      </div>
+
       {/* Step 1: File Upload */}
-      <section className="mb-6 grid gap-4 md:grid-cols-3">
+      <section
+        className={`mb-6 grid gap-4 ${
+          excelOnlyMode ? "md:grid-cols-1" : "md:grid-cols-3"
+        }`}
+      >
         <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-blue-400 hover:bg-blue-50/30">
           <FileSpreadsheet className="mb-2 h-9 w-9 text-emerald-600" />
           <span className="text-sm font-semibold text-slate-800">
@@ -164,41 +205,46 @@ export default function HomePage() {
           />
         </label>
 
-        <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-blue-400 hover:bg-blue-50/30">
-          <Upload className="mb-2 h-9 w-9 text-blue-600" />
-          <span className="text-sm font-semibold text-slate-800">
-            2. Información Mensual (.csv)
-          </span>
-          <span className="mt-1 text-xs text-slate-500">
-            {csvFile
-              ? `${csvFile.name} (${(csvFile.size / 1024).toFixed(1)} KB)`
-              : "Reporte de Motivo (diagnósticos y exámenes)"}
-          </span>
-          <input
-            type="file"
-            accept=".csv"
-            className="hidden"
-            onChange={(e) => setCsvFile(e.target.files?.[0] ?? null)}
-          />
-        </label>
+        {!excelOnlyMode && (
+          <>
+            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-blue-400 hover:bg-blue-50/30">
+              <Upload className="mb-2 h-9 w-9 text-blue-600" />
+              <span className="text-sm font-semibold text-slate-800">
+                2. Información Mensual (.csv)
+              </span>
+              <span className="mt-1 text-xs text-slate-500">
+                {csvFile
+                  ? `${csvFile.name} (${(csvFile.size / 1024).toFixed(1)} KB)`
+                  : "Reporte de Motivo (diagnósticos y exámenes)"}
+              </span>
+              <input
+                type="file"
+                accept=".csv"
+                className="hidden"
+                onChange={(e) => setCsvFile(e.target.files?.[0] ?? null)}
+              />
+            </label>
 
-        <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-rose-400 hover:bg-rose-50/30">
-          <HeartPulse className="mb-2 h-9 w-9 text-rose-600" />
-          <span className="text-sm font-semibold text-slate-800">
-            3. Signos Vitales (.csv) <span className="font-normal text-slate-500">(Opcional)</span>
-          </span>
-          <span className="mt-1 text-xs text-slate-500">
-            {vitalsFile
-              ? `${vitalsFile.name} (${(vitalsFile.size / 1024).toFixed(1)} KB)`
-              : "Columnas AK (Peso), AJ (Talla), AO (TAS), AP (TAD)"}
-          </span>
-          <input
-            type="file"
-            accept=".csv"
-            className="hidden"
-            onChange={(e) => setVitalsFile(e.target.files?.[0] ?? null)}
-          />
-        </label>
+            <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-rose-400 hover:bg-rose-50/30">
+              <HeartPulse className="mb-2 h-9 w-9 text-rose-600" />
+              <span className="text-sm font-semibold text-slate-800">
+                3. Signos Vitales (.csv){" "}
+                <span className="font-normal text-slate-500">(Opcional)</span>
+              </span>
+              <span className="mt-1 text-xs text-slate-500">
+                {vitalsFile
+                  ? `${vitalsFile.name} (${(vitalsFile.size / 1024).toFixed(1)} KB)`
+                  : "Columnas AK (Peso), AJ (Talla), AO (TAS), AP (TAD)"}
+              </span>
+              <input
+                type="file"
+                accept=".csv"
+                className="hidden"
+                onChange={(e) => setVitalsFile(e.target.files?.[0] ?? null)}
+              />
+            </label>
+          </>
+        )}
       </section>
 
       {/* Step 2: Configuration */}
@@ -309,7 +355,7 @@ export default function HomePage() {
         <div className="mt-5 flex items-center justify-end gap-3">
           <button
             type="button"
-            disabled={!excelFile || !csvFile || isProcessing}
+            disabled={!excelFile || (!excelOnlyMode && !csvFile) || isProcessing}
             onClick={handleProcess}
             className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-slate-300"
           >
