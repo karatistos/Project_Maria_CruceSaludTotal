@@ -9,7 +9,7 @@ import {
   VITALS_ONLY_INDICES,
   getStaticDefault,
 } from "./cac-schema";
-import { CsvConsultation } from "./csv-parser";
+import { CsvConsultation, VitalsCsvRecord } from "./csv-parser";
 
 export type PatientActionStatus =
   | "UPDATED"
@@ -22,6 +22,7 @@ export interface ManifestEntry {
   nombre: string;
   status: PatientActionStatus;
   hasVitalsWarning: boolean;
+  hasExamenesWarning: boolean;
   details: string[];
 }
 
@@ -36,11 +37,13 @@ export interface ProcessResult {
     excelInputRows: number;
     csvTotalRows: number;
     csvUniquePatients: number;
+    vitalsCsvRows: number;
     updatedCount: number;
     appendedCount: number;
     preservedCount: number;
     skippedIneligibleCount: number;
     novitWarningsCount: number;
+    existeWarningsCount: number;
     totalOutputRows: number;
   };
   manifestEntries: ManifestEntry[];
@@ -233,7 +236,8 @@ function cloneStyle(style: Partial<ExcelJS.Style> | undefined): Partial<ExcelJS.
 export async function processErcFiles(
   xlsxBuffer: ArrayBuffer,
   consultations: CsvConsultation[],
-  config: ProcessingConfig
+  config: ProcessingConfig,
+  vitalsRecords: VitalsCsvRecord[] = []
 ): Promise<ProcessResult> {
   const srcWorkbook = new ExcelJS.Workbook();
   await srcWorkbook.xlsx.load(xlsxBuffer);
@@ -289,6 +293,25 @@ export async function processErcFiles(
     csvByDoc.set(c.documento, list);
   }
 
+  // Group Signos Vitales CSV records by Documento, keeping most recent with vitals
+  const vitalsByDoc = new Map<string, VitalsCsvRecord>();
+  const vitalsGrouped = new Map<string, VitalsCsvRecord[]>();
+  for (const v of vitalsRecords) {
+    const list = vitalsGrouped.get(v.documento) ?? [];
+    list.push(v);
+    vitalsGrouped.set(v.documento, list);
+  }
+  for (const [doc, list] of vitalsGrouped.entries()) {
+    const sortedV = [...list].sort(
+      (a, b) =>
+        parseConsultationTimestamp(b.fecha) - parseConsultationTimestamp(a.fecha)
+    );
+    const withAny = sortedV.find((v) =>
+      Boolean(v.peso || v.talla || v.tas || v.tad)
+    );
+    vitalsByDoc.set(doc, withAny ?? sortedV[0]);
+  }
+
   const manifestEntries: ManifestEntry[] = [];
   const touchedDocs = new Set<string>();
   let updatedCount = 0;
@@ -296,6 +319,7 @@ export async function processErcFiles(
   let preservedCount = 0;
   let skippedIneligibleCount = 0;
   let novitWarningsCount = 0;
+  let existeWarningsCount = 0;
 
   for (const [doc, patientConsults] of csvByDoc.entries()) {
     const { hasHta, hasDm, eligible } =
@@ -336,6 +360,7 @@ export async function processErcFiles(
           nombre: fullName,
           status: "PRESERVED",
           hasVitalsWarning: false,
+          hasExamenesWarning: false,
           details: [
             "Paciente ya existente en Excel; consulta CSV sin códigos elegibles HTA/DM. Se conservan datos previos.",
           ],
@@ -346,6 +371,7 @@ export async function processErcFiles(
           nombre: fullName,
           status: "SKIPPED_INELIGIBLE",
           hasVitalsWarning: false,
+          hasExamenesWarning: false,
           details: [
             "No cumple criterios CIE-10 de Hipertensión (I10X) ni Diabetes Mellitus.",
           ],
@@ -433,11 +459,31 @@ export async function processErcFiles(
       row[20] = "2";
     }
 
-    // Vitals extracted if available (Campo 23-26 -> indices 24-27)
-    if (vitals.peso) setIfCsvPresent(24, vitals.peso, "Campo 23 Peso");
-    if (vitals.talla) setIfCsvPresent(25, vitals.talla, "Campo 24 Talla");
-    if (vitals.tas) setIfCsvPresent(26, vitals.tas, "Campo 25 TAS");
-    if (vitals.tad) setIfCsvPresent(27, vitals.tad, "Campo 26 TAD");
+    // Vitals: prefer Signos Vitales CSV (AK, AJ, AO, AP), fallback to text extraction
+    const csvVitals = vitalsByDoc.get(doc);
+    const pesoVal = csvVitals?.peso || vitals.peso || "";
+    const tallaVal = csvVitals?.talla || vitals.talla || "";
+    const tasVal = csvVitals?.tas || vitals.tas || "";
+    const tadVal = csvVitals?.tad || vitals.tad || "";
+
+    if (pesoVal) setIfCsvPresent(24, pesoVal, "Campo 23 Peso (AK)");
+    if (tallaVal) setIfCsvPresent(25, tallaVal, "Campo 24 Talla (AJ)");
+    if (tasVal) setIfCsvPresent(26, tasVal, "Campo 25 TAS (AO)");
+    if (tadVal) setIfCsvPresent(27, tadVal, "Campo 26 TAD (AP)");
+
+    // Check RESULTADOS DE EXAMENES across patient's consultations -> Campo 27 = "EXISTE"
+    const examTexts = patientConsults
+      .map((c) => c.resultadosExamenes.trim())
+      .filter((txt) => txt !== "" && txt !== "." && txt !== "-");
+    const hasExamenesWarning = examTexts.length > 0;
+    if (hasExamenesWarning) {
+      existeWarningsCount++;
+      row[28] = "EXISTE";
+      const preview = examTexts[0].replace(/\s+/g, " ").slice(0, 140);
+      details.push(
+        `[ADVERTENCIA EXISTE] Campo 27 marcado como "EXISTE" por contenido en RESULTADOS DE EXÁMENES: "${preview}${examTexts[0].length > 140 ? "..." : ""}"`
+      );
+    }
 
     // Fill any remaining empty cells with defaults (preserving existing Excel values)
     const novitCols: string[] = [];
@@ -474,6 +520,7 @@ export async function processErcFiles(
         nombre: fullName,
         status: "UPDATED",
         hasVitalsWarning,
+        hasExamenesWarning,
         details:
           details.length > 0
             ? details
@@ -489,6 +536,7 @@ export async function processErcFiles(
         nombre: fullName,
         status: "APPENDED",
         hasVitalsWarning,
+        hasExamenesWarning,
         details: [
           `Nuevo paciente agregado (${hasHta ? "HTA" : ""}${hasHta && hasDm ? "+" : ""}${hasDm ? "DM" : ""}).`,
           ...details,
@@ -510,6 +558,7 @@ export async function processErcFiles(
         nombre: fullName,
         status: "PRESERVED",
         hasVitalsWarning: false,
+        hasExamenesWarning: false,
         details: [
           "Paciente no aparece en el CSV del periodo; fila conservada sin modificaciones.",
         ],
@@ -579,11 +628,13 @@ export async function processErcFiles(
     excelInputRows,
     csvTotalRows: consultations.length,
     csvUniquePatients: csvByDoc.size,
+    vitalsCsvRows: vitalsRecords.length,
     updatedCount,
     appendedCount,
     preservedCount,
     skippedIneligibleCount,
     novitWarningsCount,
+    existeWarningsCount,
     totalOutputRows: existingRows.length,
   };
 
@@ -599,19 +650,21 @@ export async function processErcFiles(
     "",
     "RESUMEN DE PROCESAMIENTO:",
     `- Filas iniciales en Excel: ${stats.excelInputRows}`,
-    `- Consultas en CSV: ${stats.csvTotalRows} (${stats.csvUniquePatients} pacientes unicos)`,
+    `- Consultas en CSV Informacion Mensual: ${stats.csvTotalRows} (${stats.csvUniquePatients} pacientes unicos)`,
+    `- Registros en CSV Signos Vitales: ${stats.vitalsCsvRows}`,
     `- Pacientes actualizados (UPDATED): ${stats.updatedCount}`,
     `- Pacientes nuevos agregados (APPENDED): ${stats.appendedCount}`,
     `- Pacientes conservados sin cambios (PRESERVED): ${stats.preservedCount}`,
     `- Pacientes CSV omitidos por no ser HTA/DM (SKIPPED): ${stats.skippedIneligibleCount}`,
     `- Advertencias por signos vitales faltantes Campo 23-26 (NOVIT): ${stats.novitWarningsCount}`,
+    `- Advertencias por resultados de examenes en Campo 27 (EXISTE): ${stats.existeWarningsCount}`,
     `- Total filas en archivo final: ${stats.totalOutputRows}`,
     "",
     "DETALLE POR PACIENTE:",
     "----------------------------------------------------------------------",
     ...manifestEntries.map(
       (e) =>
-        `[${e.status}]${e.hasVitalsWarning ? " [WARN: NOVIT]" : ""} Doc: ${e.documento} | ${e.nombre}\n  - ${e.details.join("\n  - ")}`
+        `[${e.status}]${e.hasVitalsWarning ? " [WARN: NOVIT]" : ""}${e.hasExamenesWarning ? " [WARN: CAMPO 27 EXISTE]" : ""} Doc: ${e.documento} | ${e.nombre}\n  - ${e.details.join("\n  - ")}`
     ),
   ];
 

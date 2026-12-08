@@ -10,6 +10,7 @@ import {
   Download,
   FileSpreadsheet,
   FileText,
+  HeartPulse,
   Play,
   Search,
   ShieldCheck,
@@ -19,14 +20,14 @@ import {
   DEFAULT_CONFIG,
   ProcessingConfig,
 } from "@/lib/cac-schema";
-import { parseMotivoCsv } from "@/lib/csv-parser";
+import { parseMotivoCsv, parseVitalsCsv } from "@/lib/csv-parser";
 import {
   PatientActionStatus,
   ProcessResult,
   processErcFiles,
 } from "@/lib/erc-processor";
 
-type LogFilter = "ALL" | "WARNINGS" | PatientActionStatus;
+type LogFilter = "ALL" | "WARNINGS" | "EXISTE" | PatientActionStatus;
 
 function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -42,6 +43,7 @@ function downloadBlob(blob: Blob, filename: string) {
 export default function HomePage() {
   const [excelFile, setExcelFile] = useState<File | null>(null);
   const [csvFile, setCsvFile] = useState<File | null>(null);
+  const [vitalsFile, setVitalsFile] = useState<File | null>(null);
   const [config, setConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
   const [showDateOptions, setShowDateOptions] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -56,12 +58,19 @@ export default function HomePage() {
     setErrorMsg(null);
 
     try {
-      const [xlsxBuffer, csvText] = await Promise.all([
+      const [xlsxBuffer, csvText, vitalsText] = await Promise.all([
         excelFile.arrayBuffer(),
         csvFile.text(),
+        vitalsFile ? vitalsFile.text() : Promise.resolve(null),
       ]);
       const consultations = parseMotivoCsv(csvText);
-      const processed = await processErcFiles(xlsxBuffer, consultations, config);
+      const vitalsRecords = vitalsText ? parseVitalsCsv(vitalsText) : [];
+      const processed = await processErcFiles(
+        xlsxBuffer,
+        consultations,
+        config,
+        vitalsRecords
+      );
       setResult(processed);
       setLogFilter("ALL");
       setSearchQuery("");
@@ -81,9 +90,11 @@ export default function HomePage() {
     const q = searchQuery.trim().toLowerCase();
     return result.manifestEntries.filter((entry) => {
       if (logFilter === "WARNINGS" && !entry.hasVitalsWarning) return false;
+      if (logFilter === "EXISTE" && !entry.hasExamenesWarning) return false;
       if (
         logFilter !== "ALL" &&
         logFilter !== "WARNINGS" &&
+        logFilter !== "EXISTE" &&
         entry.status !== logFilter
       ) {
         return false;
@@ -133,7 +144,7 @@ export default function HomePage() {
       </header>
 
       {/* Step 1: File Upload */}
-      <section className="mb-6 grid gap-4 md:grid-cols-2">
+      <section className="mb-6 grid gap-4 md:grid-cols-3">
         <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-blue-400 hover:bg-blue-50/30">
           <FileSpreadsheet className="mb-2 h-9 w-9 text-emerald-600" />
           <span className="text-sm font-semibold text-slate-800">
@@ -142,7 +153,7 @@ export default function HomePage() {
           <span className="mt-1 text-xs text-slate-500">
             {excelFile
               ? `${excelFile.name} (${(excelFile.size / 1024).toFixed(1)} KB)`
-              : "Haz clic para seleccionar el archivo ERC_PRECURSORAS.xlsx"}
+              : "Haz clic para seleccionar ERC_PRECURSORAS.xlsx"}
           </span>
           <input
             type="file"
@@ -155,18 +166,36 @@ export default function HomePage() {
         <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-blue-400 hover:bg-blue-50/30">
           <Upload className="mb-2 h-9 w-9 text-blue-600" />
           <span className="text-sm font-semibold text-slate-800">
-            2. Reporte de Motivo (.csv)
+            2. Información Mensual (.csv)
           </span>
           <span className="mt-1 text-xs text-slate-500">
             {csvFile
               ? `${csvFile.name} (${(csvFile.size / 1024).toFixed(1)} KB)`
-              : "Haz clic para seleccionar el CSV delimitado por punto y coma"}
+              : "Reporte de Motivo (diagnósticos y exámenes)"}
           </span>
           <input
             type="file"
             accept=".csv"
             className="hidden"
             onChange={(e) => setCsvFile(e.target.files?.[0] ?? null)}
+          />
+        </label>
+
+        <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-300 bg-white p-6 text-center transition hover:border-rose-400 hover:bg-rose-50/30">
+          <HeartPulse className="mb-2 h-9 w-9 text-rose-600" />
+          <span className="text-sm font-semibold text-slate-800">
+            3. Signos Vitales (.csv) <span className="font-normal text-slate-500">(Opcional)</span>
+          </span>
+          <span className="mt-1 text-xs text-slate-500">
+            {vitalsFile
+              ? `${vitalsFile.name} (${(vitalsFile.size / 1024).toFixed(1)} KB)`
+              : "Columnas AK (Peso), AJ (Talla), AO (TAS), AP (TAD)"}
+          </span>
+          <input
+            type="file"
+            accept=".csv"
+            className="hidden"
+            onChange={(e) => setVitalsFile(e.target.files?.[0] ?? null)}
           />
         </label>
       </section>
@@ -286,7 +315,7 @@ export default function HomePage() {
       {result && (
         <section className="space-y-6">
           {/* KPI Cards */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
             <div className="rounded-xl border border-slate-200 bg-white p-4">
               <div className="text-xs text-slate-500">Actualizados</div>
               <div className="mt-1 text-2xl font-bold text-blue-700">
@@ -312,9 +341,15 @@ export default function HomePage() {
               </div>
             </div>
             <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4">
-              <div className="text-xs text-amber-800">Advertencias NOVIT</div>
+              <div className="text-xs text-amber-800">Adv. NOVIT (23-26)</div>
               <div className="mt-1 text-2xl font-bold text-amber-900">
                 {result.stats.novitWarningsCount}
+              </div>
+            </div>
+            <div className="rounded-xl border border-purple-200 bg-purple-50/70 p-4">
+              <div className="text-xs text-purple-800">Adv. EXISTE (27)</div>
+              <div className="mt-1 text-2xl font-bold text-purple-900">
+                {result.stats.existeWarningsCount}
               </div>
             </div>
             <div className="rounded-xl border border-slate-200 bg-white p-4">
@@ -401,7 +436,8 @@ export default function HomePage() {
               {(
                 [
                   ["ALL", "Todos"],
-                  ["WARNINGS", "Advertencias NOVIT"],
+                  ["WARNINGS", "Adv. NOVIT (23-26)"],
+                  ["EXISTE", "Adv. EXISTE (27)"],
                   ["UPDATED", "Actualizados"],
                   ["APPENDED", "Agregados"],
                   ["PRESERVED", "Conservados"],
@@ -441,6 +477,12 @@ export default function HomePage() {
                       <span className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-100 px-2 py-0.5 font-semibold text-amber-900">
                         <AlertTriangle className="h-3 w-3" />
                         NOVIT
+                      </span>
+                    )}
+                    {entry.hasExamenesWarning && (
+                      <span className="inline-flex items-center gap-1 rounded border border-purple-300 bg-purple-100 px-2 py-0.5 font-semibold text-purple-900">
+                        <AlertTriangle className="h-3 w-3" />
+                        CAMPO 27: EXISTE
                       </span>
                     )}
                     <span className="font-mono font-semibold text-slate-800">
